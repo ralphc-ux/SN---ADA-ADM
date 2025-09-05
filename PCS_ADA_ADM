@@ -1,0 +1,344 @@
+SET NOCOUNT ON;
+
+-- ====== DATE WINDOW ======
+DECLARE @StartDate date = '2025-08-14';
+DECLARE @EndDate   date = CAST(GETDATE() AS date);
+
+-- ====== SCHOOLS ======
+DECLARE @SchoolNumberList TABLE (SchoolNumber varchar(32) PRIMARY KEY);
+INSERT INTO @SchoolNumberList VALUES
+ ('740302'),('740304'),('740308'),('740309'),('740310'),('740320'),('740324'),('740292'),
+ ('740332'),('740330'),('740333'),('740337'),('740336'),('740338'),('740334'),
+ ('740344'),('740340'),('740358'),('740352'),('740360'),('740297'),('740362'),('740501'),
+ ('740366'),('740368'),('740293'),('740294'),('740291'),('740374'),('740375'),
+ ('740376'),('740500'),('740379'),('740383'),('740386'),('740388'),('740390'),
+ ('740396'),('740378'),('740380'),('740400'),('740402'),('740404'),('740406');
+
+-- ====== CLEAN SLATE ======
+DROP TABLE IF EXISTS #AllSchools, #Days, #DayPairs, #EnrollDays, #MemCounts,
+                      #Cand, #RawAtt, #ConfigByDay, #DailyAbsent, #Daily, #PeriodOnlyAbsent;
+
+-- Map School.Number -> SchoolID/Name
+SELECT s.SchoolID, s.Number AS SchoolNumber, COALESCE(s.Name, s.Number) AS SchoolName
+INTO #AllSchools
+FROM dbo.School s
+JOIN @SchoolNumberList l ON CAST(s.Number AS varchar(32)) = l.SchoolNumber;
+
+-- Instructional days
+SELECT cal.SchoolID, d.CalendarID, d.[date] AS SchoolDate
+INTO #Days
+FROM dbo.[Day] d
+JOIN dbo.Calendar cal ON cal.CalendarID = d.CalendarID
+JOIN #AllSchools a ON a.SchoolID = cal.SchoolID
+WHERE d.instruction = 1
+  AND d.[date] BETWEEN @StartDate AND @EndDate;
+
+SELECT DISTINCT SchoolID, SchoolDate
+INTO #DayPairs
+FROM #Days;
+
+-- ====== MEMBERSHIP (ADM basis) ======
+CREATE TABLE #EnrollDays (
+  SchoolID      int           NOT NULL,
+  SchoolDate    date          NOT NULL,
+  StudentKey    nvarchar(100) NOT NULL,   -- PersonID or StudentID
+  StudentNumber nvarchar(100) NULL,       -- if available
+  PRIMARY KEY (SchoolID, SchoolDate, StudentKey)
+);
+
+DECLARE @EnrTbl sysname=NULL, @EnrPerson sysname=NULL, @EnrStudID sysname=NULL, @EnrCal sysname=NULL, @EnrSch sysname=NULL,
+        @EnrBeg sysname=NULL, @EnrEnd sysname=NULL, @EnrActive sysname=NULL, @EnrStudNum sysname=NULL;
+
+IF OBJECT_ID('dbo.StudentEnrollment','U')            IS NOT NULL SET @EnrTbl='StudentEnrollment';
+ELSE IF OBJECT_ID('dbo.Enrollment','U')              IS NOT NULL SET @EnrTbl='Enrollment';
+ELSE IF OBJECT_ID('dbo.StudentSchoolEnrollment','U') IS NOT NULL SET @EnrTbl='StudentSchoolEnrollment';
+
+IF @EnrTbl IS NOT NULL
+BEGIN
+  IF COL_LENGTH('dbo.'+@EnrTbl,'PersonID')      IS NOT NULL SET @EnrPerson='PersonID';
+  IF COL_LENGTH('dbo.'+@EnrTbl,'StudentID')     IS NOT NULL SET @EnrStudID='StudentID';
+  IF COL_LENGTH('dbo.'+@EnrTbl,'StudentNumber') IS NOT NULL SET @EnrStudNum='StudentNumber';
+  IF COL_LENGTH('dbo.'+@EnrTbl,'CalendarID')    IS NOT NULL SET @EnrCal='CalendarID';
+  IF COL_LENGTH('dbo.'+@EnrTbl,'SchoolID')      IS NOT NULL SET @EnrSch='SchoolID';
+  IF COL_LENGTH('dbo.'+@EnrTbl,'StartDate')     IS NOT NULL SET @EnrBeg='StartDate';
+  IF @EnrBeg IS NULL AND COL_LENGTH('dbo.'+@EnrTbl,'BeginDate') IS NOT NULL SET @EnrBeg='BeginDate';
+  IF @EnrBeg IS NULL AND COL_LENGTH('dbo.'+@EnrTbl,'Start')     IS NOT NULL SET @EnrBeg='Start';
+  IF COL_LENGTH('dbo.'+@EnrTbl,'EndDate')       IS NOT NULL SET @EnrEnd='EndDate';
+  IF @EnrEnd IS NULL AND COL_LENGTH('dbo.'+@EnrTbl,'LeaveDate') IS NOT NULL SET @EnrEnd='LeaveDate';
+  IF @EnrEnd IS NULL AND COL_LENGTH('dbo.'+@EnrTbl,'End')       IS NOT NULL SET @EnrEnd='End';
+  IF COL_LENGTH('dbo.'+@EnrTbl,'Active')        IS NOT NULL SET @EnrActive='Active';
+  IF @EnrActive IS NULL AND COL_LENGTH('dbo.'+@EnrTbl,'IsActive') IS NOT NULL SET @EnrActive='IsActive';
+
+  IF (COALESCE(@EnrPerson,@EnrStudID) IS NOT NULL) AND (@EnrCal IS NOT NULL OR @EnrSch IS NOT NULL) AND @EnrBeg IS NOT NULL
+  BEGIN
+    DECLARE @Join nvarchar(max)    = CASE WHEN @EnrCal IS NOT NULL THEN 'se.['+@EnrCal+']=d.CalendarID' ELSE 'se.['+@EnrSch+']=d.SchoolID' END;
+    DECLARE @EndCond nvarchar(max) = CASE WHEN @EnrEnd IS NOT NULL THEN ' AND (se.['+@EnrEnd+'] IS NULL OR d.SchoolDate <= se.['+@EnrEnd+'])' ELSE '' END;
+    DECLARE @ActCond nvarchar(max) = CASE WHEN @EnrActive IS NOT NULL THEN ' AND se.['+@EnrActive+'] = 1' ELSE '' END;
+
+    DECLARE @KeySel nvarchar(max) =
+      CASE WHEN @EnrPerson IS NOT NULL THEN 'CAST(se.['+@EnrPerson+'] AS nvarchar(100))'
+           ELSE 'CAST(se.['+@EnrStudID+'] AS nvarchar(100))'
+      END;
+
+    DECLARE @StudNumSel nvarchar(max) =
+      CASE WHEN @EnrStudNum IS NOT NULL THEN 'CAST(se.['+@EnrStudNum+'] AS nvarchar(100))' ELSE 'NULL' END;
+
+    DECLARE @sql_enr nvarchar(max) = N'
+      INSERT INTO #EnrollDays (SchoolID, SchoolDate, StudentKey, StudentNumber)
+      SELECT DISTINCT d.SchoolID, d.SchoolDate, '+@KeySel+', '+@StudNumSel+'
+      FROM #Days d
+      JOIN dbo.['+@EnrTbl+'] se ON '+@Join+'
+      WHERE d.SchoolDate >= se.['+@EnrBeg+']'+@EndCond+@ActCond+';';
+    EXEC (@sql_enr);
+  END
+END
+
+-- ADM per school/day
+CREATE TABLE #MemCounts (
+  SchoolID int NOT NULL,
+  SchoolDate date NOT NULL,
+  MembershipDays int NOT NULL,
+  PRIMARY KEY (SchoolID, SchoolDate)
+);
+INSERT INTO #MemCounts (SchoolID, SchoolDate, MembershipDays)
+SELECT SchoolID, SchoolDate, COUNT(*) FROM #EnrollDays GROUP BY SchoolID, SchoolDate;
+
+-- ====== ATTENDANCE DISCOVERY (broad, includes CodeText) ======
+CREATE TABLE #RawAtt (
+  SchoolID    int NOT NULL,
+  SchoolDate  date NOT NULL,
+  StudentKey  nvarchar(100) NOT NULL,
+  HasPeriod   tinyint NOT NULL,     -- 1=period-level, 0=daily-level
+  IsAbsent    tinyint NOT NULL,
+  IsPresent   tinyint NOT NULL,
+  CodeText    nvarchar(100) NULL,   -- best-effort code/status text
+  SourceTable sysname NULL
+);
+
+CREATE TABLE #Cand (object_id int NOT NULL, sch sysname NOT NULL, tbl sysname NOT NULL);
+INSERT INTO #Cand (object_id, sch, tbl)
+SELECT t.object_id, QUOTENAME(SCHEMA_NAME(t.schema_id)), QUOTENAME(t.name)
+FROM sys.tables t
+WHERE
+  t.name LIKE '%Attend%' OR t.name LIKE '%Daily%' OR t.name LIKE '%Absenc%' OR t.name LIKE '%Absent%' OR t.name LIKE '%Present%'
+  OR EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id=t.object_id AND (
+       c.name LIKE '%Attend%' OR c.name LIKE '%Daily%' OR c.name LIKE '%Date%'
+    OR c.name LIKE '%Absenc%' OR c.name LIKE '%Absent%' OR c.name LIKE '%Present%'
+    OR c.name LIKE '%Excused%' OR c.name LIKE '%Unexcused%' OR c.name LIKE '%Minutes%' OR c.name LIKE '%Code%' OR c.name LIKE '%Status%'));
+
+DECLARE @obj int, @sch sysname, @tbl sysname;
+DECLARE @DateCol sysname, @StudPerson sysname, @StudID sysname, @StudNumber sysname;
+DECLARE @PresentExpr nvarchar(max), @AbsentExpr nvarchar(max), @HasPeriodExpr nvarchar(max), @AllDayExpr nvarchar(max);
+DECLARE @hpParts nvarchar(max), @hpCount int;
+DECLARE @JoinKeyExpr nvarchar(max), @HaveAnyJoin int;
+DECLARE @CodeParts nvarchar(max), @CodeCount int, @CodeExpr nvarchar(max);
+DECLARE @sql_ins nvarchar(max), @SourceLiteral nvarchar(400);
+
+DECLARE cur CURSOR LOCAL FAST_FORWARD FOR SELECT object_id, sch, tbl FROM #Cand;
+OPEN cur; FETCH NEXT FROM cur INTO @obj, @sch, @tbl;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+  SET @DateCol = NULL; SET @StudPerson = NULL; SET @StudID = NULL; SET @StudNumber = NULL;
+  SET @PresentExpr = NULL; SET @AbsentExpr = NULL; SET @HasPeriodExpr = NULL; SET @AllDayExpr = NULL;
+  SET @hpParts = ''; SET @hpCount = 0; SET @JoinKeyExpr=''; SET @HaveAnyJoin=0;
+  SET @CodeParts = ''; SET @CodeCount = 0; SET @CodeExpr = 'NULL';
+  SET @sql_ins = NULL; SET @SourceLiteral = NULL;
+
+  -- Date column candidates
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Date')                SET @DateCol='Date';
+  IF @DateCol IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='SchoolDate')       SET @DateCol='SchoolDate';
+  IF @DateCol IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='EventDate')        SET @DateCol='EventDate';
+  IF @DateCol IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendanceDate')   SET @DateCol='AttendanceDate';
+  IF @DateCol IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='DayDate')          SET @DateCol='DayDate';
+  IF @DateCol IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttDate')          SET @DateCol='AttDate';
+  IF @DateCol IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='EntryDate')        SET @DateCol='EntryDate';
+  IF @DateCol IS NULL GOTO NextTable;
+
+  -- Student columns (we can join by any)
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='PersonID')      SET @StudPerson='PersonID';
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='StudentID')     SET @StudID='StudentID';
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='StudentNumber') SET @StudNumber='StudentNumber';
+  IF @StudPerson IS NULL AND @StudID IS NULL AND @StudNumber IS NULL GOTO NextTable;
+
+  IF @StudPerson IS NOT NULL BEGIN
+    SET @JoinKeyExpr = @JoinKeyExpr + CASE WHEN @HaveAnyJoin=0 THEN '' ELSE ' OR ' END
+                    + 'e.StudentKey = CAST(ae.['+@StudPerson+'] AS nvarchar(100))'; SET @HaveAnyJoin=1; END
+  IF @StudID IS NOT NULL BEGIN
+    SET @JoinKeyExpr = @JoinKeyExpr + CASE WHEN @HaveAnyJoin=0 THEN '' ELSE ' OR ' END
+                    + 'e.StudentKey = CAST(ae.['+@StudID+'] AS nvarchar(100))'; SET @HaveAnyJoin=1; END
+  IF @StudNumber IS NOT NULL BEGIN
+    SET @JoinKeyExpr = @JoinKeyExpr + CASE WHEN @HaveAnyJoin=0 THEN '' ELSE ' OR ' END
+                    + 'e.StudentNumber = CAST(ae.['+@StudNumber+'] AS nvarchar(100))'; SET @HaveAnyJoin=1; END
+  IF @HaveAnyJoin = 0 GOTO NextTable;
+
+  -- HasPeriod detection
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='PeriodID')    BEGIN SET @hpParts = @hpParts + CASE WHEN @hpCount=0 THEN 'ae.[PeriodID]' ELSE ',ae.[PeriodID]' END; SET @hpCount+=1; END
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Period')      BEGIN SET @hpParts = @hpParts + CASE WHEN @hpCount=0 THEN 'ae.[Period]' ELSE ',ae.[Period]' END; SET @hpCount+=1; END
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='PeriodIndex') BEGIN SET @hpParts = @hpParts + CASE WHEN @hpCount=0 THEN 'ae.[PeriodIndex]' ELSE ',ae.[PeriodIndex]' END; SET @hpCount+=1; END
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='SectionID')   BEGIN SET @hpParts = @hpParts + CASE WHEN @hpCount=0 THEN 'ae.[SectionID]' ELSE ',ae.[SectionID]' END; SET @hpCount+=1; END
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Section')     BEGIN SET @hpParts = @hpParts + CASE WHEN @hpCount=0 THEN 'ae.[Section]' ELSE ',ae.[Section]' END; SET @hpCount+=1; END
+
+  IF @hpCount = 0 SET @HasPeriodExpr = '0';
+  ELSE IF @hpCount = 1 SET @HasPeriodExpr = 'CASE WHEN ' + @hpParts + ' IS NOT NULL THEN 1 ELSE 0 END';
+  ELSE SET @HasPeriodExpr = 'CASE WHEN COALESCE(' + @hpParts + ') IS NOT NULL THEN 1 ELSE 0 END';
+
+  -- All-day flag => daily-level
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AllDay')    SET @AllDayExpr = 'CASE WHEN ae.[AllDay]=1 THEN 1 ELSE 0 END';
+  IF @AllDayExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='IsAllDay') SET @AllDayExpr = 'CASE WHEN ae.[IsAllDay]=1 THEN 1 ELSE 0 END';
+  IF @AllDayExpr IS NOT NULL SET @HasPeriodExpr = 'CASE WHEN ' + @AllDayExpr + '=1 THEN 0 ELSE ' + @HasPeriodExpr + ' END';
+
+  -- Present signals
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='PresentMinutes')     SET @PresentExpr = 'CASE WHEN ISNULL(ae.[PresentMinutes],0) > 0 THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='MinutesPresent')        SET @PresentExpr = 'CASE WHEN ISNULL(ae.[MinutesPresent],0) > 0 THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='MinutesInAttendance')   SET @PresentExpr = 'CASE WHEN ISNULL(ae.[MinutesInAttendance],0) > 0 THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='MinutesAttended')       SET @PresentExpr = 'CASE WHEN ISNULL(ae.[MinutesAttended],0) > 0 THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendedMinutes')       SET @PresentExpr = 'CASE WHEN ISNULL(ae.[AttendedMinutes],0) > 0 THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='IsPresent')             SET @PresentExpr = 'CASE WHEN ae.[IsPresent] = 1 THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Present')               SET @PresentExpr = 'CASE WHEN ae.[Present] = 1 THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Status')                SET @PresentExpr = 'CASE WHEN ae.[Status] LIKE ''P%'' THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendanceStatus')      SET @PresentExpr = 'CASE WHEN ae.[AttendanceStatus] LIKE ''P%'' THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Code')                  SET @PresentExpr = 'CASE WHEN ae.[Code] IN (''P'',''PR'',''PP'',''T'',''TDY'',''ISS'') OR ae.[Code] LIKE ''P%'' THEN 1 ELSE 0 END';
+  IF @PresentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendanceCode')        SET @PresentExpr = 'CASE WHEN ae.[AttendanceCode] IN (''P'',''PR'',''PP'',''T'',''TDY'',''ISS'') OR ae.[AttendanceCode] LIKE ''P%'' THEN 1 ELSE 0 END';
+
+  -- Absent signals (broad)
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='IsAbsent')           SET @AbsentExpr = 'CASE WHEN ae.[IsAbsent] = 1 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Absent')                 SET @AbsentExpr = 'CASE WHEN ae.[Absent] = 1 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Absence')                SET @AbsentExpr = 'CASE WHEN ISNULL(ae.[Absence],0) = 1 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='ExcusedAbsence')         SET @AbsentExpr = 'CASE WHEN ISNULL(ae.[ExcusedAbsence],0) = 1 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='UnexcusedAbsence')       SET @AbsentExpr = 'CASE WHEN ISNULL(ae.[UnexcusedAbsence],0) = 1 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Excused')                SET @AbsentExpr = 'CASE WHEN ISNULL(ae.[Excused],0) = 1 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Unexcused')              SET @AbsentExpr = 'CASE WHEN ISNULL(ae.[Unexcused],0) = 1 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AbsentMinutes')          SET @AbsentExpr = 'CASE WHEN ISNULL(ae.[AbsentMinutes],0) > 0 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='MinutesAbsent')          SET @AbsentExpr = 'CASE WHEN ISNULL(ae.[MinutesAbsent],0) > 0 THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Status')
+    SET @AbsentExpr = 'CASE WHEN ae.[Status] LIKE ''A%'' OR ae.[Status] LIKE ''%ABS%'' OR ae.[Status] LIKE ''%ABSENT%'' OR ae.[Status] LIKE ''UNX%'' OR ae.[Status] LIKE ''UNEX%'' OR ae.[Status] LIKE ''OSS%'' THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendanceStatus')
+    SET @AbsentExpr = 'CASE WHEN ae.[AttendanceStatus] LIKE ''A%'' OR ae.[AttendanceStatus] LIKE ''%ABS%'' OR ae.[AttendanceStatus] LIKE ''%ABSENT%'' OR ae.[AttendanceStatus] LIKE ''UNX%'' OR ae.[AttendanceStatus] LIKE ''UNEX%'' OR ae.[AttendanceStatus] LIKE ''OSS%'' THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Code')
+    SET @AbsentExpr = 'CASE WHEN ae.[Code] IN (''A'',''AE'',''AU'',''UA'',''UE'',''UNX'',''UNEX'',''OSS'') OR ae.[Code] LIKE ''%ABS%'' OR ae.[Code] LIKE ''%ABSENT%'' THEN 1 ELSE 0 END';
+  IF @AbsentExpr IS NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendanceCode')
+    SET @AbsentExpr = 'CASE WHEN ae.[AttendanceCode] IN (''A'',''AE'',''AU'',''UA'',''UE'',''UNX'',''UNEX'',''OSS'') OR ae.[AttendanceCode] LIKE ''%ABS%'' OR ae.[AttendanceCode] LIKE ''%ABSENT%'' THEN 1 ELSE 0 END';
+
+  -- CodeText capture
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendanceCode') BEGIN SET @CodeParts = @CodeParts + CASE WHEN @CodeCount=0 THEN 'ae.[AttendanceCode]' ELSE ',ae.[AttendanceCode]' END; SET @CodeCount+=1; END
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Code')           BEGIN SET @CodeParts = @CodeParts + CASE WHEN @CodeCount=0 THEN 'ae.[Code]'           ELSE ',ae.[Code]'           END; SET @CodeCount+=1; END
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='Status')         BEGIN SET @CodeParts = @CodeParts + CASE WHEN @CodeCount=0 THEN 'ae.[Status]'         ELSE ',ae.[Status]'         END; SET @CodeCount+=1; END
+  IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=@obj AND name='AttendanceStatus') BEGIN SET @CodeParts = @CodeParts + CASE WHEN @CodeCount=0 THEN 'ae.[AttendanceStatus]' ELSE ',ae.[AttendanceStatus]' END; SET @CodeCount+=1; END
+
+  IF @CodeCount = 1 SET @CodeExpr = 'CAST(' + @CodeParts + ' AS nvarchar(100))';
+  ELSE IF @CodeCount > 1 SET @CodeExpr = 'CAST(COALESCE(' + @CodeParts + ') AS nvarchar(100))';
+
+  IF @DateCol IS NOT NULL AND @HaveAnyJoin = 1 AND (@PresentExpr IS NOT NULL OR @AbsentExpr IS NOT NULL)
+  BEGIN
+    SET @SourceLiteral = '''' + @sch + '.' + @tbl + '''';
+    SET @sql_ins =
+      'INSERT INTO #RawAtt (SchoolID, SchoolDate, StudentKey, HasPeriod, IsAbsent, IsPresent, CodeText, SourceTable)
+       SELECT e.SchoolID,
+              CAST(ae.['+@DateCol+'] AS date) AS SchoolDate,
+              e.StudentKey,
+              '+@HasPeriodExpr+' AS HasPeriod,
+              '+COALESCE(@AbsentExpr,'0')+'  AS IsAbsent,
+              '+COALESCE(@PresentExpr,'0')+' AS IsPresent,
+              '+@CodeExpr+'                   AS CodeText,
+              '+@SourceLiteral+'
+       FROM '+@sch+'.'+@tbl+' ae
+       JOIN #EnrollDays e
+         ON ('+@JoinKeyExpr+')
+        AND e.SchoolDate = CAST(ae.['+@DateCol+'] AS date)
+       WHERE ae.['+@DateCol+'] BETWEEN @StartDate AND @EndDate;';
+    EXEC sp_executesql @sql_ins, N'@StartDate date, @EndDate date', @StartDate=@StartDate, @EndDate=@EndDate;
+  END;
+
+  NextTable:
+  FETCH NEXT FROM cur INTO @obj, @sch, @tbl;
+END
+CLOSE cur; DEALLOCATE cur;
+
+-- ====== CONFIG: Does a school/date have DAILY rows?
+CREATE TABLE #ConfigByDay (
+  SchoolID int NOT NULL,
+  SchoolDate date NOT NULL,
+  HasDaily bit NOT NULL,
+  PRIMARY KEY (SchoolID, SchoolDate)
+);
+
+INSERT INTO #ConfigByDay (SchoolID, SchoolDate, HasDaily)
+SELECT dp.SchoolID, dp.SchoolDate,
+       CASE WHEN EXISTS (SELECT 1 FROM #RawAtt r WHERE r.SchoolID=dp.SchoolID AND r.SchoolDate=dp.SchoolDate AND r.HasPeriod=0) THEN 1 ELSE 0 END
+FROM #DayPairs dp;
+
+-- ====== DAILY ABSENCE SET (distinct students with a DAILY absence)
+CREATE TABLE #DailyAbsent (
+  SchoolID int NOT NULL,
+  SchoolDate date NOT NULL,
+  StudentKey nvarchar(100) NOT NULL,
+  PRIMARY KEY (SchoolID, SchoolDate, StudentKey)
+);
+
+INSERT INTO #DailyAbsent (SchoolID, SchoolDate, StudentKey)
+SELECT DISTINCT r.SchoolID, r.SchoolDate, r.StudentKey
+FROM #RawAtt r
+JOIN #ConfigByDay cfg ON cfg.SchoolID = r.SchoolID AND cfg.SchoolDate = r.SchoolDate AND cfg.HasDaily = 1
+WHERE r.HasPeriod = 0
+  AND (
+        r.IsAbsent = 1
+        OR (r.CodeText IS NOT NULL AND (
+              r.CodeText IN ('A','AE','AU','UA','UE','UNX','UNEX','OSS') OR
+              r.CodeText LIKE 'A%' OR r.CodeText LIKE '%ABS%' OR r.CodeText LIKE '%ABSENT%' OR r.CodeText LIKE 'UNX%' OR r.CodeText LIKE 'UNEX%' OR r.CodeText LIKE 'OSS%'
+            ))
+      );
+
+-- ====== PERIOD FALLBACK (no daily rows)
+CREATE TABLE #PeriodOnlyAbsent (
+  SchoolID int NOT NULL,
+  SchoolDate date NOT NULL,
+  StudentKey nvarchar(100) NOT NULL,
+  PRIMARY KEY (SchoolID, SchoolDate, StudentKey)
+);
+
+INSERT INTO #PeriodOnlyAbsent (SchoolID, SchoolDate, StudentKey)
+SELECT DISTINCT r.SchoolID, r.SchoolDate, r.StudentKey
+FROM #RawAtt r
+JOIN #ConfigByDay cfg ON cfg.SchoolID=r.SchoolID AND cfg.SchoolDate=r.SchoolDate AND cfg.HasDaily=0
+WHERE r.HasPeriod=1
+GROUP BY r.SchoolID, r.SchoolDate, r.StudentKey
+HAVING
+  SUM(CASE WHEN r.IsAbsent=0 THEN 1 ELSE 0 END) = 0
+  AND SUM(1) > 0;
+
+-- ====== BUILD FINAL DAILY COUNTS ======
+CREATE TABLE #Daily (
+  SchoolID int NOT NULL,
+  SchoolDate date NOT NULL,
+  ADM int NOT NULL,
+  ADA int NOT NULL,
+  PRIMARY KEY (SchoolID, SchoolDate)
+);
+
+INSERT INTO #Daily (SchoolID, SchoolDate, ADM, ADA)
+SELECT
+  p.SchoolID,
+  p.SchoolDate,
+  ISNULL(m.MembershipDays,0) AS ADM,
+  CASE
+     WHEN (SELECT HasDaily FROM #ConfigByDay c WHERE c.SchoolID=p.SchoolID AND c.SchoolDate=p.SchoolDate) = 1
+       THEN ISNULL(m.MembershipDays,0) - (SELECT COUNT(*) FROM #DailyAbsent da WHERE da.SchoolID=p.SchoolID AND da.SchoolDate=p.SchoolDate)
+     ELSE
+       ISNULL(m.MembershipDays,0) - (SELECT COUNT(*) FROM #PeriodOnlyAbsent pa WHERE pa.SchoolID=p.SchoolID AND pa.SchoolDate=p.SchoolDate)
+  END AS ADA
+FROM #DayPairs p
+LEFT JOIN #MemCounts m ON m.SchoolID=p.SchoolID AND m.SchoolDate=p.SchoolDate;
+
+-- ====== FINAL (headers exactly as requested) ======
+SELECT
+  d.SchoolDate                             AS [TransationDate],
+  CAST(0 AS int)                           AS [LaborHours],
+  CAST(0 AS int)                           AS [lunchLaborHours],
+  CAST(0 AS int)                           AS [LunchLaborHours],
+  d.ADM                                    AS [DailyMemberShip],
+  d.ADA                                    AS [DailyAttendance],
+  s.SchoolName                             AS [SchoolName]
+FROM #Daily d
+JOIN #AllSchools s ON s.SchoolID = d.SchoolID
+ORDER BY [TransationDate], [SchoolName];
